@@ -829,15 +829,15 @@ function extractRegularRules(css: string): CssRule[] {
 function splitTopLevelBlocks(css: string): string[] {
   const blocks: string[] = [];
   let depth = 0;
-  let start = 0;
+  let blockStart = 0; // Start of the current top-level construct (selector + body)
   for (let i = 0; i < css.length; i++) {
     if (css[i] === "{") {
-      if (depth === 0) start = i;
       depth++;
     } else if (css[i] === "}") {
       depth--;
       if (depth === 0) {
-        blocks.push(css.substring(start, i + 1));
+        blocks.push(css.substring(blockStart, i + 1));
+        blockStart = i + 1;
       }
     }
   }
