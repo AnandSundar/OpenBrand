@@ -1,7 +1,16 @@
 import * as cheerio from "cheerio";
 import probe from "probe-image-size";
 import sharp from "sharp";
-import type { LogoAsset, ColorAsset, BackdropAsset } from "./types";
+import type {
+  LogoAsset,
+  ColorAsset,
+  BackdropAsset,
+  FontAsset,
+  FontSource,
+  TypographyAsset,
+  HeadingStyle,
+  BodyStyle,
+} from "./types";
 
 const USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -648,4 +657,372 @@ function extractBrandName(
   }
 
   return "";
+}
+
+// ── Typography extraction ────────────────────────────────────────────
+
+// Generic CSS family names (CSS Fonts Module Level 4). These appear in
+// font-family stacks as fallbacks; we filter them so we only surface
+// custom font families the site actually loaded.
+const GENERIC_FONT_FAMILIES = new Set([
+  "sans-serif",
+  "serif",
+  "monospace",
+  "system-ui",
+  "cursive",
+  "fantasy",
+  "ui-serif",
+  "ui-sans-serif",
+  "ui-monospace",
+  "ui-rounded",
+  "emoji",
+  "math",
+  "fangsong",
+  "inherit",
+  "initial",
+  "unset",
+  "revert",
+  "none",
+  "revert-layer",
+]);
+
+const GOOGLE_FONTS_HOSTS = ["fonts.googleapis.com", "fonts.gstatic.com"];
+const TYPEKIT_HOSTS = ["use.typekit.net"];
+
+export async function extractTypography(
+  $: cheerio.CheerioAPI,
+  html: string,
+  baseUrl: string
+): Promise<TypographyAsset> {
+  // 1. Collect CSS sources: inline <style> blocks + external stylesheet URLs.
+  const inlineCss: string[] = [];
+  $("style").each((_, el) => {
+    const text = $(el).text();
+    if (text) inlineCss.push(text);
+  });
+
+  const externalUrls: string[] = [];
+  $('link[rel="stylesheet"]').each((_, el) => {
+    const href = $(el).attr("href");
+    const resolved = resolveUrl(href, baseUrl);
+    if (!resolved) return;
+    if (isAllowlistedStylesheet(resolved, baseUrl)) {
+      externalUrls.push(resolved);
+    }
+  });
+
+  // 2. Fetch external CSS in parallel; tolerate individual failures.
+  const externalResults = await Promise.allSettled(
+    externalUrls.map((url) => fetchCss(url))
+  );
+  const fetchedCss: string[] = [];
+  for (const r of externalResults) {
+    if (r.status === "fulfilled" && r.value) {
+      fetchedCss.push(r.value);
+    }
+  }
+
+  // 3. Parse @font-face and selector rules across all CSS (inline + fetched).
+  const combinedCss = [...inlineCss, ...fetchedCss].join("\n");
+  const fontFaces = extractFontFaceRules(combinedCss);
+  const regularRules = extractRegularRules(combinedCss);
+
+  // 4. Build font assets and heading/body styles.
+  const fonts = buildFontAssets(fontFaces, baseUrl);
+  const h1Style = buildHeadingStyle("h1", regularRules, $);
+  const h2Style = buildHeadingStyle("h2", regularRules, $);
+  const bodyStyle = buildBodyStyle(regularRules, $);
+
+  const styles: TypographyAsset["styles"] = {};
+  if (h1Style) styles.h1 = h1Style;
+  if (h2Style) styles.h2 = h2Style;
+  if (bodyStyle) styles.body = bodyStyle;
+
+  return { fonts, styles };
+}
+
+function isAllowlistedStylesheet(url: string, baseUrl: string): boolean {
+  if (GOOGLE_FONTS_HOSTS.some((host) => url.includes(host))) return true;
+  if (TYPEKIT_HOSTS.some((host) => url.includes(host))) return true;
+  try {
+    return new URL(url).origin === new URL(baseUrl).origin;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchCss(url: string): Promise<string | null> {
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": USER_AGENT },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    return res.text();
+  } catch {
+    return null;
+  }
+}
+
+interface FontFaceRule {
+  family: string;
+  srcUrl: string | null;
+  weight: number | null;
+  weightIsRange: boolean;
+}
+
+interface CssRule {
+  selector: string;
+  declarations: Map<string, string>;
+}
+
+function extractFontFaceRules(css: string): FontFaceRule[] {
+  const stripped = stripComments(css);
+  const topBlocks = splitTopLevelBlocks(stripped);
+  const rules: FontFaceRule[] = [];
+  for (const block of topBlocks) {
+    const openBrace = block.indexOf("{");
+    if (openBrace === -1) continue;
+    const selector = block.substring(0, openBrace).trim();
+    if (!/^@font-face\b/i.test(selector)) continue;
+    const body = block.substring(openBrace + 1, block.length - 1);
+    const declarations = parseDeclarations(body);
+    const family = declarations.get("font-family")?.replace(/['"]/g, "").trim();
+    if (!family) continue;
+    const srcDecl = declarations.get("src") || "";
+    const srcMatch = srcDecl.match(/url\(\s*["']?([^"')]+)["']?\s*\)/);
+    const srcUrl = srcMatch ? srcMatch[1] : null;
+    const weightDecl = declarations.get("font-weight")?.trim() || "";
+    let weight: number | null = null;
+    let weightIsRange = false;
+    if (/^\d+$/.test(weightDecl)) {
+      weight = parseInt(weightDecl, 10);
+    } else if (/^\d+\s+\d+$/.test(weightDecl)) {
+      weightIsRange = true;
+    }
+    rules.push({ family, srcUrl, weight, weightIsRange });
+  }
+  return rules;
+}
+
+function extractRegularRules(css: string): CssRule[] {
+  const stripped = stripComments(css);
+  const topBlocks = splitTopLevelBlocks(stripped);
+  const rules: CssRule[] = [];
+  for (const block of topBlocks) {
+    const openBrace = block.indexOf("{");
+    if (openBrace === -1) continue;
+    const selector = block.substring(0, openBrace).trim();
+    if (selector.startsWith("@")) continue; // skip @-rules
+    const body = block.substring(openBrace + 1, block.length - 1);
+    const declarations = parseDeclarations(body);
+    if (declarations.size > 0) {
+      rules.push({ selector, declarations });
+    }
+  }
+  return rules;
+}
+
+function splitTopLevelBlocks(css: string): string[] {
+  const blocks: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < css.length; i++) {
+    if (css[i] === "{") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (css[i] === "}") {
+      depth--;
+      if (depth === 0) {
+        blocks.push(css.substring(start, i + 1));
+      }
+    }
+  }
+  return blocks;
+}
+
+function stripComments(css: string): string {
+  return css.replace(/\/\*[\s\S]*?\*\//g, "");
+}
+
+function parseDeclarations(body: string): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const decl of splitOnTopLevel(body, ";")) {
+    const trimmed = decl.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx === -1) continue;
+    const key = trimmed.substring(0, colonIdx).trim().toLowerCase();
+    const value = trimmed.substring(colonIdx + 1).trim();
+    if (key && value) map.set(key, value);
+  }
+  return map;
+}
+
+function splitOnTopLevel(s: string, sep: string): string[] {
+  const result: string[] = [];
+  let depth = 0;
+  let current = "";
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "(") depth++;
+    else if (s[i] === ")") depth--;
+    if (s[i] === sep && depth === 0) {
+      result.push(current);
+      current = "";
+    } else {
+      current += s[i];
+    }
+  }
+  if (current) result.push(current);
+  return result;
+}
+
+function classifyFontSource(srcUrl: string | null): FontSource {
+  if (!srcUrl) return "system";
+  if (srcUrl.includes("fonts.gstatic.com") || srcUrl.includes("fonts.googleapis.com")) {
+    return "google-fonts";
+  }
+  if (srcUrl.includes("use.typekit.net")) {
+    return "typekit";
+  }
+  return "self-hosted";
+}
+
+function buildFontAssets(
+  fontFaces: FontFaceRule[],
+  baseUrl: string
+): FontAsset[] {
+  // Group by family (case-insensitive), filtering generic names.
+  const grouped = new Map<string, FontFaceRule[]>();
+  for (const ff of fontFaces) {
+    if (GENERIC_FONT_FAMILIES.has(ff.family.toLowerCase())) continue;
+    const key = ff.family.toLowerCase();
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key)!.push(ff);
+  }
+
+  const assets: FontAsset[] = [];
+  for (const rules of grouped.values()) {
+    const weights: number[] = [];
+    const srcUrls: string[] = [];
+    let hasRange = false;
+    for (const r of rules) {
+      if (r.weight !== null) weights.push(r.weight);
+      if (r.weightIsRange) hasRange = true;
+      if (r.srcUrl) {
+        const resolved = resolveUrl(r.srcUrl, baseUrl);
+        if (resolved) srcUrls.push(resolved);
+      }
+    }
+
+    const family = rules[0].family;
+    const source = classifyFontSource(rules[0].srcUrl);
+
+    const asset: FontAsset = { family, source };
+    if (!hasRange && weights.length > 0) {
+      asset.weights = [...new Set(weights)].sort((a, b) => a - b);
+    }
+    if (srcUrls.length === 1) {
+      asset.url = srcUrls[0];
+    }
+    assets.push(asset);
+  }
+  return assets;
+}
+
+function buildHeadingStyle(
+  tag: "h1" | "h2",
+  rules: CssRule[],
+  $: cheerio.CheerioAPI
+): HeadingStyle | undefined {
+  const style: HeadingStyle = {};
+  for (const rule of rules) {
+    if (!rule.selector.toLowerCase().includes(tag)) continue;
+    applyStyleFromDeclarations(rule.declarations, style);
+    if (style.fontFamily && style.fontSize && style.fontWeight !== undefined) break;
+  }
+  // Inline style attribute on the element takes precedence.
+  const inline = $(tag).first().attr("style") || "";
+  if (inline) {
+    applyInlineStyle(inline, style);
+  }
+  if (style.fontFamily || style.fontSize || style.fontWeight !== undefined) {
+    return style;
+  }
+  return undefined;
+}
+
+function buildBodyStyle(
+  rules: CssRule[],
+  $: cheerio.CheerioAPI
+): BodyStyle | undefined {
+  const style: BodyStyle = {};
+  for (const rule of rules) {
+    const sel = rule.selector.toLowerCase();
+    if (!sel.includes("body") && !sel.includes("html")) continue;
+    applyStyleFromDeclarations(rule.declarations, style);
+    if (style.fontFamily && style.fontSize && style.fontWeight !== undefined) break;
+  }
+  const inline = $("body").first().attr("style") || "";
+  if (inline) {
+    applyInlineStyle(inline, style);
+  }
+  if (style.fontFamily || style.fontSize || style.fontWeight !== undefined) {
+    return style;
+  }
+  return undefined;
+}
+
+function applyStyleFromDeclarations(
+  decls: Map<string, string>,
+  target: { fontFamily?: string; fontSize?: string; fontWeight?: number }
+): void {
+  if (!target.fontFamily) {
+    const ff = decls.get("font-family");
+    if (ff) {
+      const first = firstNonGenericFamily(ff);
+      if (first) target.fontFamily = first;
+    }
+  }
+  if (!target.fontSize) {
+    const fs = decls.get("font-size");
+    if (fs) target.fontSize = fs;
+  }
+  if (target.fontWeight === undefined) {
+    const fw = decls.get("font-weight");
+    if (fw && /^\d+$/.test(fw)) target.fontWeight = parseInt(fw, 10);
+  }
+}
+
+function applyInlineStyle(
+  inline: string,
+  target: { fontFamily?: string; fontSize?: string; fontWeight?: number }
+): void {
+  for (const decl of inline.split(";")) {
+    const trimmed = decl.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx === -1) continue;
+    const key = trimmed.substring(0, colonIdx).trim().toLowerCase();
+    const value = trimmed.substring(colonIdx + 1).trim();
+    if (!value) continue;
+    if (key === "font-family") {
+      const first = firstNonGenericFamily(value);
+      if (first) target.fontFamily = first;
+    } else if (key === "font-size") {
+      target.fontSize = value;
+    } else if (key === "font-weight" && /^\d+$/.test(value)) {
+      target.fontWeight = parseInt(value, 10);
+    }
+  }
+}
+
+function firstNonGenericFamily(fontFamilyDecl: string): string | null {
+  for (const raw of splitOnTopLevel(fontFamilyDecl, ",")) {
+    const part = raw.trim().replace(/^['"]|['"]$/g, "");
+    if (!part) continue;
+    if (GENERIC_FONT_FAMILIES.has(part.toLowerCase())) continue;
+    return part;
+  }
+  return null;
 }
