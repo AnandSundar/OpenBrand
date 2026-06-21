@@ -15,7 +15,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "extract_brand_assets",
       description:
-        "Extract brand assets (logos, colors, backdrop images, brand name) from a website URL. Returns structured data with logo URLs, hex colors with usage hints, backdrop/OG images, and the detected brand name.",
+        "Extract brand assets (logos, colors, backdrop images, brand name, typography) from a website URL. Returns structured data with logo URLs, hex colors with usage hints, backdrop/OG images, the detected brand name, and typography (font families with sources + heading/body styles).",
       inputSchema: {
         type: "object" as const,
         properties: {

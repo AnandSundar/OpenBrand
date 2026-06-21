@@ -1,6 +1,6 @@
 ---
 name: openbrand
-description: Extract brand assets (logos, colors, backdrop images, brand name) from any website URL. Use when building branded interfaces, generating style guides, or needing brand identity data from a URL.
+description: Extract brand assets (logos, colors, backdrop images, brand name, typography) from any website URL. Use when building branded interfaces, generating style guides, or needing brand identity data from a URL.
 ---
 
 # OpenBrand
@@ -36,6 +36,7 @@ if (result.ok) {
   // result.data.logos → LogoAsset[]
   // result.data.colors → ColorAsset[]
   // result.data.backdrop_images → BackdropAsset[]
+  // result.data.typography → TypographyAsset
 }
 ```
 
@@ -54,6 +55,7 @@ curl "https://openbrand.sh/api/extract?url=https://stripe.com" \
 | **Brand colors** | theme-color meta tags, manifest.json, dominant colors from logo imagery |
 | **Backdrop images** | og:image, CSS backgrounds, hero/banner images |
 | **Brand name** | og:site_name, application-name, logo alt text, page title |
+| **Typography** | Inline `<style>` blocks, Google Fonts, Typekit, same-origin stylesheets (font families with source classification + h1/h2/body styles) |
 
 ## Response format
 
@@ -69,7 +71,16 @@ curl "https://openbrand.sh/api/extract?url=https://stripe.com" \
   ],
   "backdrops": [
     { "url": "https://...", "description": "Hero image" }
-  ]
+  ],
+  "typography": {
+    "fonts": [
+      { "family": "Inter", "source": "self-hosted", "weights": [400, 700], "url": "https://..." }
+    ],
+    "styles": {
+      "h1": { "fontFamily": "Inter", "fontSize": "48px", "fontWeight": 700 },
+      "body": { "fontFamily": "Inter", "fontSize": "16px", "fontWeight": 400 }
+    }
+  }
 }
 ```
 
