@@ -61,6 +61,12 @@ export async function GET(request: NextRequest) {
       if (cached) {
         const result = cached.result as BrandExtractionResult;
 
+        // Normalize legacy cache entries (pre-typography) so the response shape
+        // is always complete even for results cached before this field existed.
+        if (!result.typography) {
+          result.typography = { fonts: [], styles: {} };
+        }
+
         console.log(JSON.stringify({ event: "extract_cache_hit", url, source, user_id: userId, brandName: result.brandName }));
 
         // Log the cache hit (fire-and-forget)
@@ -117,6 +123,7 @@ export async function GET(request: NextRequest) {
       logos: extracted.data.logos || [],
       colors: extracted.data.colors || [],
       backdrops: extracted.data.backdrop_images || [],
+      typography: extracted.data.typography || { fonts: [], styles: {} },
     };
 
     console.log(JSON.stringify({

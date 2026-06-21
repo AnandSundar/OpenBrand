@@ -155,6 +155,7 @@ async function parseHtml(
   colors: ColorAsset[];
   backdrop_images: BackdropAsset[];
   brand_name: string;
+  typography: TypographyAsset;
 }> {
   const $ = cheerio.load(html);
   const domainName = getDomainName(baseUrl);
@@ -162,12 +163,14 @@ async function parseHtml(
   const { logos, backdrops: imgBackdrops } = await extractImages($, baseUrl, domainName);
   const colors = await extractColors($, baseUrl, logos);
   const cssBackdrops = extractCssBackdrops($, html, baseUrl);
+  const typography = await extractTypography($, html, baseUrl);
 
   return {
     logos,
     colors,
     backdrop_images: [...cssBackdrops, ...imgBackdrops],
     brand_name: extractBrandName($, domainName),
+    typography,
   };
 }
 
